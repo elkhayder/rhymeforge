@@ -1,0 +1,99 @@
+@import url('https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@400;600;700;800&family=JetBrains+Mono:wght@400;500;700;800&display=swap');
+@import "tailwindcss";
+
+
+@theme {
+  --color-darkBg: #0a0a0f;
+  --color-darkCard: #0e0e16;
+  --color-darkBorder: #1c1c2e;
+  --color-darkHeader: #050508;
+  
+  --font-mono: 'JetBrains Mono', monospace;
+  --font-sans: 'Barlow Condensed', sans-serif;
+}
+
+
+body {
+  margin: 0;
+  padding: 0;
+  background-color: #0a0a0f;
+  color: #e2e8f0;
+  font-family: var(--font-sans);
+  overflow: hidden;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* Custom Scrollbars to replicate DAW feel */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: #060609;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #27273a;
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #3f3f5a;
+}
+
+/* Monospaced lyrics section override */
+.font-lyrics {
+  font-family: var(--font-mono);
+}
+
+/* Selection highlight overlays */
+.word-token {
+  user-select: none;
+  cursor: pointer;
+  transition: all 0.1s ease;
+}
+
+.word-token:hover {
+  background-color: rgba(255, 255, 255, 0.08);
+}
+
+.word-token.selected-in-range {
+  background-color: rgba(255, 255, 255, 0.18) !important;
+  color: #ffffff;
+}
+
+/* Timeline grid backgrounds */
+.timeline-bg {
+  background-image: linear-gradient(rgba(255, 255, 255, 0.015) 1px, transparent 1px),
+                    linear-gradient(90deg, rgba(255, 255, 255, 0.015) 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+
+/* Custom glow borders for DAW layout cards */
+.daw-border {
+  border: 1px solid #181824;
+}
+
+.daw-card {
+  background-color: #0e0e16;
+  border: 1px solid #1c1c2e;
+}
+
+/* Pulse animation for rhyme groups in the mock preview and lyrics editor */
+@keyframes syncPulse {
+  0%, 100% {
+    transform: scale(1);
+    filter: brightness(1);
+  }
+  50% {
+    transform: scale(1.05);
+    filter: brightness(1.3) drop-shadow(0 0 8px var(--pulse-color));
+  }
+}
+
+.animate-sync-pulse {
+  animation: syncPulse 1.2s infinite ease-in-out;
+  display: inline-block;
+}
