@@ -41,6 +41,7 @@ function formatTime(seconds: number): string {
 // UI state
 const isSidebarOpen = ref(true)
 const isPopoverOpen = ref(false)
+const popoverAnchor = ref<HTMLElement | null>(null)
 const selectedTokenIds = ref<string[]>([])
 const selectedTokens = computed(() => lyricsStore.words.filter(w => selectedTokenIds.value.includes(w.id)))
 
@@ -51,9 +52,50 @@ const isDraggingFile = ref(false)
 const isSelectingRange = ref(false)
 const selectStartWord = ref<WordToken | null>(null)
 
-// Timing & Scrubbing mechanics
-const isInlineScrubbing = ref(false)
-const activeScrubbingLineIdx = ref<number | null>(null)
+// DAW Syllable Arranger Setup & Mechanics
+const isDraggingBlock = ref(false)
+const draggedTokenId = ref<string | null>(null)
+let dragStartX = 0
+let dragStartOffset = 0
+
+const isGridScrubbing = ref(false)
+
+const activeLineWords = computed(() => {
+  return lyricsStore.words
+    .filter(w => w.lineIndex === lyricsStore.activeLineIndex)
+    .sort((a, b) => a.wordIndex - b.wordIndex)
+})
+
+const timelineTicks = computed(() => {
+  const lineIdx = lyricsStore.activeLineIndex
+  const duration = getLineDuration(lineIdx)
+  if (duration <= 0) return []
+  
+  let step = 0.5
+  if (duration > 8) step = 2.0
+  else if (duration > 4) step = 1.0
+  
+  const ticks = []
+  for (let t = 0; t <= duration; t += step) {
+    ticks.push({
+      time: t,
+      percent: (t / duration) * 100
+    })
+  }
+  return ticks
+})
+
+const playheadLeftPercent = computed(() => {
+  const lineIdx = lyricsStore.activeLineIndex
+  const line = lyricsStore.lines[lineIdx]
+  if (!line) return -1
+  
+  const duration = getLineDuration(lineIdx)
+  if (duration <= 0) return -1
+  
+  const relativeTime = playbackStore.currentTime - line.timestamp
+  return (relativeTime / duration) * 100
+})
 
 // Project Management UI States & Actions
 const isProjectMenuOpen = ref(false)
@@ -234,6 +276,7 @@ function startWordSelection(word: WordToken, e: MouseEvent) {
   isSelectingRange.value = true
   selectStartWord.value = word
   selectedTokenIds.value = [word.id]
+  popoverAnchor.value = e.currentTarget as HTMLElement
   isPopoverOpen.value = false
 }
 
@@ -340,53 +383,147 @@ function getLineDuration(lineIdx: number): number {
   return Math.max(0.1, playbackStore.duration - line.timestamp)
 }
 
-function getLineProgress(lineIdx: number): number {
-  const line = lyricsStore.lines[lineIdx]
-  if (!line) return 0
-  const duration = getLineDuration(lineIdx)
-  const time = playbackStore.currentTime
-  if (time < line.timestamp) return 0
-  const nextLine = lyricsStore.lines[lineIdx + 1]
-  if (nextLine && time > nextLine.timestamp) return 1
-  if (!nextLine && time > playbackStore.duration) return 1
-  return Math.max(0, Math.min(1, (time - line.timestamp) / duration))
-}
+function getDAWBlockStyle(word: WordToken) {
+  const lineIdx = lyricsStore.activeLineIndex
+  const lineDuration = getLineDuration(lineIdx)
+  if (lineDuration <= 0) return {}
 
-// Drag & Scrub on mini-timeline tracks
-function startInlineScrubbing(lineIdx: number, e: MouseEvent) {
-  isInlineScrubbing.value = true
-  activeScrubbingLineIdx.value = lineIdx
-  inlineScrub(lineIdx, e)
+  const left = (word.timeOffset / lineDuration) * 100
   
-  const moveHandler = (event: MouseEvent) => {
-    if (isInlineScrubbing.value && activeScrubbingLineIdx.value !== null) {
-      inlineScrub(activeScrubbingLineIdx.value, event)
+  // Calculate duration of the block
+  let blockDuration = 0.3 // default
+  const wordsInLine = activeLineWords.value
+  const currentSortedIdx = wordsInLine.findIndex(w => w.id === word.id)
+  
+  if (currentSortedIdx !== -1) {
+    if (currentSortedIdx < wordsInLine.length - 1) {
+      blockDuration = Math.max(0.1, wordsInLine[currentSortedIdx + 1].timeOffset - word.timeOffset)
+    } else {
+      blockDuration = Math.max(0.1, lineDuration - word.timeOffset)
     }
   }
   
-  const upHandler = () => {
-    isInlineScrubbing.value = false
-    activeScrubbingLineIdx.value = null
-    window.removeEventListener('mousemove', moveHandler)
-    window.removeEventListener('mouseup', upHandler)
+  const width = (blockDuration / lineDuration) * 100
+  const group = groupsStore.groups.find(g => g.id === word.groupId)
+  
+  const styles: Record<string, string> = {
+    left: `${left}%`,
+    width: `${width}%`,
   }
   
-  window.addEventListener('mousemove', moveHandler)
-  window.addEventListener('mouseup', upHandler)
+  if (group) {
+    styles.backgroundColor = hexToRgba(group.color, 0.15)
+    styles.borderColor = group.color
+    styles.boxShadow = `0 0 6px ${hexToRgba(group.color, 0.2)}`
+  } else {
+    styles.backgroundColor = '#161622'
+    styles.borderColor = '#2d2d48'
+  }
+  
+  return styles
 }
 
-function inlineScrub(lineIdx: number, e: MouseEvent) {
-  const trackElement = document.getElementById(`inline-track-${lineIdx}`)
-  if (!trackElement) return
-  const rect = trackElement.getBoundingClientRect()
-  const clickX = e.clientX - rect.left
+function startBlockDrag(tokenId: string, event: MouseEvent) {
+  event.stopPropagation()
+  event.preventDefault()
+  
+  isDraggingBlock.value = true
+  draggedTokenId.value = tokenId
+  dragStartX = event.clientX
+  
+  const token = lyricsStore.words.find(w => w.id === tokenId)
+  if (token) {
+    dragStartOffset = token.timeOffset
+  }
+  
+  window.addEventListener('mousemove', handleBlockDrag)
+  window.addEventListener('mouseup', stopBlockDrag)
+}
+
+function handleBlockDrag(event: MouseEvent) {
+  if (!isDraggingBlock.value || !draggedTokenId.value) return
+  
+  const activeLineIdx = lyricsStore.activeLineIndex
+  const lineDuration = getLineDuration(activeLineIdx)
+  if (lineDuration <= 0) return
+  
+  const gridEl = document.getElementById('daw-grid-timeline')
+  if (!gridEl) return
+  
+  const rect = gridEl.getBoundingClientRect()
+  const deltaX = event.clientX - dragStartX
+  const deltaTime = (deltaX / rect.width) * lineDuration
+  
+  let newOffset = dragStartOffset + deltaTime
+  newOffset = Math.max(0, Math.min(lineDuration - 0.05, newOffset))
+  
+  // Snap to frame (30fps)
+  const frameDuration = 1 / 30
+  newOffset = Math.round(newOffset / frameDuration) * frameDuration
+  
+  lyricsStore.updateWordTimeOffset(draggedTokenId.value, newOffset)
+}
+
+function stopBlockDrag() {
+  isDraggingBlock.value = false
+  draggedTokenId.value = null
+  window.removeEventListener('mousemove', handleBlockDrag)
+  window.removeEventListener('mouseup', stopBlockDrag)
+}
+
+function startGridScrub(event: MouseEvent) {
+  if (event.button !== 0) return
+  
+  // Don't scrub if clicking on a draggable block
+  const target = event.target as HTMLElement
+  if (target.closest('.daw-block')) return
+  
+  isGridScrubbing.value = true
+  handleGridScrub(event)
+  
+  window.addEventListener('mousemove', handleGridScrub)
+  window.addEventListener('mouseup', stopGridScrub)
+}
+
+function handleGridScrub(event: MouseEvent) {
+  if (isDraggingBlock.value) return
+  
+  const activeLineIdx = lyricsStore.activeLineIndex
+  const line = lyricsStore.lines[activeLineIdx]
+  if (!line) return
+  
+  const lineDuration = getLineDuration(activeLineIdx)
+  const gridEl = document.getElementById('daw-grid-timeline')
+  if (!gridEl) return
+  
+  const rect = gridEl.getBoundingClientRect()
+  const clickX = event.clientX - rect.left
   const ratio = Math.max(0, Math.min(1, clickX / rect.width))
   
+  const targetTime = line.timestamp + ratio * lineDuration
+  playbackStore.seek(targetTime)
+}
+
+function stopGridScrub() {
+  isGridScrubbing.value = false
+  window.removeEventListener('mousemove', handleGridScrub)
+  window.removeEventListener('mouseup', stopGridScrub)
+}
+
+function selectAndOpenPopover(word: WordToken, event: MouseEvent) {
+  event.stopPropagation()
+  event.preventDefault()
+  
+  selectedTokenIds.value = [word.id]
+  popoverAnchor.value = event.currentTarget as HTMLElement
+  isPopoverOpen.value = true
+}
+
+function adjustActiveLineTime(amount: number) {
+  const lineIdx = lyricsStore.activeLineIndex
   const line = lyricsStore.lines[lineIdx]
   if (line) {
-    const duration = getLineDuration(lineIdx)
-    const targetTime = line.timestamp + ratio * duration
-    playbackStore.seek(targetTime)
+    lyricsStore.updateLineTimestamp(lineIdx, line.timestamp + amount)
   }
 }
 
@@ -722,11 +859,12 @@ function confirmDeleteGroup(id: string) {
               :key="lineIdx"
               :id="`lyric-line-${lineIdx}`"
               :class="[
-                'flex flex-col gap-2 rounded border-l-2 p-3 transition duration-150 bg-[#0e0e17]/35 border-[#1c1c30]/40',
+                'flex flex-col gap-2 rounded border-l-2 p-3 transition duration-150 bg-[#0e0e17]/35 border-[#1c1c30]/40 cursor-pointer',
                 lyricsStore.activeLineIndex === lineIdx
-                  ? 'border-cyan-400 bg-cyan-950/10 bg-opacity-30 text-white'
-                  : 'hover:bg-[#12121e]/80 text-slate-400'
+                  ? 'border-cyan-400 bg-cyan-950/10 bg-opacity-30 text-white shadow-[0_0_15px_rgba(34,211,238,0.05)]'
+                  : 'hover:bg-[#12121e]/80 text-slate-400 border-transparent'
               ]"
+              @click="playbackStore.seek(line.timestamp)"
             >
               <!-- Info metadata block -->
               <div class="flex items-center gap-4">
@@ -764,52 +902,159 @@ function confirmDeleteGroup(id: string) {
                 </div>
               </div>
 
-              <!-- INLINE SCRUBBER TRACK -->
-              <div 
-                :id="`inline-track-${lineIdx}`"
-                class="h-4 bg-[#0a0a0f] hover:bg-[#12121c] border border-darkBorder rounded relative cursor-ew-resize overflow-hidden select-none"
-                @mousedown="startInlineScrubbing(lineIdx, $event)"
+            </div>
+          </div>
+        </div>
+
+        <!-- DAW Syllable Arranger Panel -->
+        <div class="h-[340px] border-t border-[#1c1c30] bg-[#09090e] flex flex-col shrink-0 relative z-20 select-none">
+          <!-- Arranger Header -->
+          <div class="flex items-center justify-between px-4 py-2 border-b border-darkBorder bg-[#0f0f18]">
+            <div class="flex items-center gap-2 min-w-0">
+              <span class="text-xs font-black uppercase tracking-wider text-slate-400">DAW Syllable Arranger</span>
+              <span class="text-[10px] text-slate-500 font-medium truncate max-w-[200px] md:max-w-[300px]" v-if="lyricsStore.lines[lyricsStore.activeLineIndex]">
+                Line {{ lyricsStore.activeLineIndex + 1 }}: "{{ lyricsStore.lines[lyricsStore.activeLineIndex].text }}"
+              </span>
+            </div>
+            
+            <!-- Controls (Fine control buttons) -->
+            <div class="flex items-center gap-2 flex-shrink-0" v-if="lyricsStore.lines[lyricsStore.activeLineIndex]">
+              <button 
+                @click="adjustActiveLineTime(-0.1)"
+                class="h-6 px-1.5 rounded border border-[#2d2d46] bg-darkBg text-[10px] font-bold text-slate-400 hover:text-white transition cursor-pointer"
+                title="Shift active line start -0.1s"
               >
-                <!-- Progressive fill bar -->
-                <div 
-                  class="absolute top-0 bottom-0 left-0 bg-cyan-400/20 border-r border-cyan-400 transition-all duration-75"
-                  :style="{ width: `${getLineProgress(lineIdx) * 100}%` }"
-                ></div>
+                -0.1s
+              </button>
+              <button 
+                @click="adjustActiveLineTime(0.1)"
+                class="h-6 px-1.5 rounded border border-[#2d2d46] bg-darkBg text-[10px] font-bold text-slate-400 hover:text-white transition cursor-pointer"
+                title="Shift active line start +0.1s"
+              >
+                +0.1s
+              </button>
+              <span class="text-[10px] text-slate-500 font-mono">
+                Start: {{ formatTime(lyricsStore.lines[lyricsStore.activeLineIndex].timestamp) }}
+              </span>
+            </div>
+          </div>
 
-                <!-- Timing ticks for syllables -->
-                <template v-for="wordToken in flatWords.filter(w => w.lineIndex === lineIdx)" :key="wordToken.id">
-                  <div 
-                    v-if="wordToken.timeOffset > 0"
-                    class="absolute top-0 bottom-0 w-px border-l"
-                    :style="{ 
-                      left: `${(wordToken.timeOffset / getLineDuration(lineIdx)) * 100}%`,
-                      borderColor: groupsStore.groups.find(g => g.id === wordToken.groupId)?.color || '#2d2d46',
-                      borderStyle: wordToken.groupId ? 'solid' : 'dashed'
-                    }"
-                    :title="`${wordToken.word} (+${Math.round(wordToken.timeOffset * 30)}f)`"
-                  >
-                    <!-- Small colored dot visual offset indicator -->
-                    <div 
-                      v-if="wordToken.groupId"
-                      class="absolute top-0.5 -left-0.5 h-1 w-1 rounded-full"
-                      :style="{ 
-                        backgroundColor: groupsStore.groups.find(g => g.id === wordToken.groupId)?.color || '#39ff14',
-                        boxShadow: `0 0 4px ${groupsStore.groups.find(g => g.id === wordToken.groupId)?.color || '#39ff14'}`
-                      }"
-                    ></div>
-                  </div>
-                </template>
+          <!-- Arranger Grid Workspace -->
+          <div class="flex-1 flex overflow-hidden relative">
+            
+            <!-- Left track labels (Word list) -->
+            <div class="w-24 border-r border-darkBorder bg-[#07070b] flex flex-col overflow-y-auto select-none">
+              <!-- Header cell for time ruler -->
+              <div class="h-6 border-b border-darkBorder flex-shrink-0 bg-darkHeader flex items-center justify-center">
+                <span class="text-[9px] font-bold uppercase tracking-wider text-slate-600">Syllable</span>
+              </div>
+              
+              <!-- Word labels rows -->
+              <div 
+                v-for="wordToken in activeLineWords" 
+                :key="wordToken.id" 
+                class="h-10 border-b border-darkBorder/40 px-2 flex items-center gap-1.5 hover:bg-[#12121c]/40 transition text-xs font-bold font-mono text-slate-300 min-w-0"
+              >
+                <span 
+                  class="h-2 w-2 rounded-full flex-shrink-0"
+                  :style="{ 
+                    backgroundColor: groupsStore.groups.find(g => g.id === wordToken.groupId)?.color || '#4b5563',
+                    boxShadow: wordToken.groupId ? `0 0 4px ${groupsStore.groups.find(g => g.id === wordToken.groupId)?.color}` : 'none'
+                  }"
+                ></span>
+                <span class="truncate hover:text-cyan-400 cursor-pointer" @click="selectAndOpenPopover(wordToken, $event)">
+                  {{ wordToken.word }}
+                </span>
+              </div>
+              
+              <!-- Fallback empty track labels -->
+              <div v-if="activeLineWords.length === 0" class="flex-1 flex items-center justify-center text-center p-2">
+                <span class="text-[10px] text-slate-600">Empty</span>
+              </div>
+            </div>
 
-                <!-- Track duration text readout -->
+            <!-- Right grid timeline (Piano roll workspace) -->
+            <div 
+              id="daw-grid-timeline"
+              class="flex-1 flex flex-col overflow-hidden relative bg-[#09090e] cursor-crosshair select-none"
+              @mousedown="startGridScrub"
+            >
+              <!-- Time Ruler ticks at the top -->
+              <div class="h-6 border-b border-darkBorder bg-darkHeader relative flex-shrink-0">
                 <div 
-                  v-if="lyricsStore.activeLineIndex === lineIdx"
-                  class="absolute right-1.5 top-0.5 text-[8px] font-mono font-bold text-slate-600 pointer-events-none select-none leading-none"
+                  v-for="tick in timelineTicks" 
+                  :key="tick.time"
+                  class="absolute top-0 bottom-0 border-l border-darkBorder/40 text-[8px] font-mono text-slate-500 pl-1 pt-1 leading-none"
+                  :style="{ left: `${tick.percent}%` }"
                 >
-                  DUR: {{ getLineDuration(lineIdx).toFixed(2) }}s
+                  {{ tick.time.toFixed(1) }}s
                 </div>
               </div>
 
+              <!-- Rows Workspace -->
+              <div class="flex-1 overflow-y-auto relative">
+                
+                <!-- Vertical Grid lines (draws through background) -->
+                <div class="absolute inset-0 pointer-events-none z-0">
+                  <div 
+                    v-for="tick in timelineTicks" 
+                    :key="'grid-' + tick.time"
+                    class="absolute top-0 bottom-0 border-l border-darkBorder/15"
+                    :style="{ left: `${tick.percent}%` }"
+                  ></div>
+                </div>
+
+                <!-- Draggable blocks inside their row tracks -->
+                <div 
+                  v-for="wordToken in activeLineWords" 
+                  :key="wordToken.id"
+                  class="h-10 border-b border-[#1c1c30]/20 relative flex items-center z-10"
+                >
+                  <!-- Draggable Block pill -->
+                  <div 
+                    class="daw-block absolute h-7 rounded border font-mono text-[10px] font-bold flex items-center justify-between px-2 cursor-grab active:cursor-grabbing transition duration-75"
+                    :class="[
+                      isWordSelected(wordToken)
+                        ? 'border-white bg-[#1c1c38] text-white shadow-lg selected-in-range'
+                        : 'border-[#2d2d48]/80 text-slate-300'
+                    ]"
+                    :style="getDAWBlockStyle(wordToken)"
+                    @mousedown.stop="startBlockDrag(wordToken.id, $event)"
+                    @click.stop="selectAndOpenPopover(wordToken, $event)"
+                  >
+                    <!-- Left border matching group color -->
+                    <div 
+                      class="absolute left-0 top-0 bottom-0 w-1 rounded-l" 
+                      :style="{ backgroundColor: groupsStore.groups.find(g => g.id === wordToken.groupId)?.color || '#4b5563' }"
+                    ></div>
+
+                    <span class="truncate pl-1 select-none pointer-events-none">{{ wordToken.word }}</span>
+                    <span class="text-[8px] opacity-60 font-mono select-none pointer-events-none pl-1 text-slate-400">
+                      +{{ (wordToken.timeOffset).toFixed(2) }}s
+                    </span>
+                  </div>
+                </div>
+                
+                <!-- Fallback message -->
+                <div v-if="activeLineWords.length === 0" class="absolute inset-0 flex items-center justify-center text-slate-600 text-xs">
+                  Select or play a lyric line above to arrange syllables.
+                </div>
+              </div>
+
+              <!-- DAW playhead sweep pointer line -->
+              <div 
+                class="absolute top-6 bottom-0 w-0.5 bg-red-500 z-20 pointer-events-none"
+                :style="{ 
+                  left: `${playheadLeftPercent}%`,
+                  opacity: playheadLeftPercent >= 0 && playheadLeftPercent <= 100 ? 1 : 0
+                }"
+              >
+                <!-- Triangle tip indicator -->
+                <div class="absolute top-0 -left-1.5 w-0 h-0 border-l-[6px] border-l-transparent border-r-[6px] border-r-transparent border-t-[6px] border-t-red-500"></div>
+              </div>
+
             </div>
+
           </div>
         </div>
 
@@ -817,6 +1062,7 @@ function confirmDeleteGroup(id: string) {
         <WordPopover
           :is-open="isPopoverOpen"
           :selected-tokens="selectedTokens"
+          :anchor-element="popoverAnchor"
           @close="isPopoverOpen = false"
         />
       </section>

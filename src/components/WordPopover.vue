@@ -9,6 +9,7 @@ import { X, Sparkles, Plus, Trash2, Scissors, Clock, ArrowLeftRight } from '@luc
 const props = defineProps<{
   isOpen: boolean
   selectedTokens: WordToken[]
+  anchorElement?: HTMLElement | null
 }>()
 
 const emit = defineEmits<{
@@ -101,8 +102,20 @@ const arrowRef = ref<HTMLElement | null>(null)
 const virtualElement = computed(() => {
   return {
     getBoundingClientRect() {
-      const elements = document.querySelectorAll('.selected-in-range')
+      let selector = '.selected-in-range'
+      if (props.anchorElement) {
+        if (props.anchorElement.closest('.daw-block') || props.anchorElement.closest('#daw-grid-timeline')) {
+          selector = '.daw-block.selected-in-range'
+        } else {
+          selector = 'span.word-token.selected-in-range'
+        }
+      }
+      
+      const elements = document.querySelectorAll(selector)
       if (elements.length === 0) {
+        if (props.anchorElement) {
+          return props.anchorElement.getBoundingClientRect()
+        }
         return new DOMRect(0, 0, 0, 0)
       }
       
@@ -223,6 +236,8 @@ function handleOutsideClick(e: MouseEvent) {
   const target = e.target as HTMLElement
   if (floatingRef.value && floatingRef.value.contains(target)) return
   if (target.closest('.word-token')) return
+  if (target.closest('.daw-block')) return
+  if (target.closest('.daw-label')) return
   if (target.closest('.group-picker-trigger')) return
   emit('close')
 }
